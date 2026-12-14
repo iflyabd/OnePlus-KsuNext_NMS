@@ -26,8 +26,8 @@
   "unicode": true,
   "ntsync": false,
   "blacklist_modules": "",
-  "uname": "9-o-g21d44ecba6e6",
-  "ktimestamp": "Sat Oct 31 11:44:20 UTC 2026",
+  "uname": "9-o-g931a7e2ba585",
+  "ktimestamp": "Thu Aug 13 10:46:39 UTC 2026",
   "kcompiler": "Android (7284624, based on r416183b) clang version 12.0.5 (https://android.googlesource.com/toolchain/llvm-project c935d99d7cf2016289302412d708641d52d2f7ee), LLD 12.0.5 (/buildbot/src/android/llvm-toolchain/out/llvm-project/lld c935d99d7cf2016289302412d708641d52d2f7ee)",
   "kabi_pin": "oplus_binder_desc_hooks"
 }
