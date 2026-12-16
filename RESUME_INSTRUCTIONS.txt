@@ -1,0 +1,154 @@
+ONE PLUS 11R (CPH2487) — BOOTLOOP RECOVERY + KERNEL FIX: RESUME INSTRUCTIONS
+Saved: 2026-12-16 (from PC session). Read this first when resuming from the phone's Termux OpenCode.
+
+====================================================================
+0. TL;DR / WHERE WE STOPPED
+====================================================================
+Device: OnePlus 11R CPH2487 (OP11r, SM8475 / waipio, "udon"), serial 81f12a48.
+- Bootloader UNLOCKED (orange state), active slot was _b.
+- TWRP 3.7.1_12-Udon-Color597-V2.1 is on BOTH recovery_a and recovery_b. Do NOT flash payload recovery.img.
+- Stock payload 16.0.5.1301 (fingerprint OnePlus/CPH2487/OP5961L1:16/BP2A.250605.015/T.R4T3.1ec16aa_6c695f_698c49:user/release-keys) was reflashed to slot B (45 images, recovery skipped). Userdata kept (~55 GB).
+- boot_b verified stock: sha256 c126ab69b641875f41af0dfc1f26de89afc18ec02541290e02cb05bd7aa6343d == payload boot.img.
+- system_b, system_ext_b, vendor_boot_b, dtbo_b all hash-match payload. vbmeta_b/vbmeta_system_b/vbmeta_vendor_b raw hashes differ from payload only because partitions are 64 KB and images are 4-12 KB (zero padding) — NOT a problem.
+- Android STILL bootloops at OnePlus logo (~1 min) while TWRP boots fine and /data is intact/decrypted.
+
+LAST ACTION BEFORE ADDING THIS FILE:
+- In TWRP: `mv /metadata/ota /metadata/ota.bak; sync` (stale OTA state: /metadata/ota/state said update "initiated", 15 empty snapshots for *_a dated 2026-12-06; OTA target was slot a while we boot slot b).
+- Then `adb reboot` to system. The phone NEVER re-enumerated on USB (adb/fastboot/USB all empty for 3+ minutes). No further remote action was possible. The phone is probably still bootlooping at the logo (stuck before USB comes up) or was powered off/unplugged.
+
+Userdata backup exists on the PC. Screen-lock PIN for TWRP decrypt: 955447.
+
+====================================================================
+1. FIRST THING: GET BACK INTO TWRP / FASTBOOT
+====================================================================
+- Phone off -> hold Vol Down + Power (~10 s) for Recovery (TWRP); or Vol Up + Vol Down + Power for bootloader/fastboot.
+- Connect USB DIRECT to a motherboard port (no hub). On Windows use the OLD fastboot 34.0.5 (`%TEMP%\pt_old\fastboot.exe`); newer fastboot v37 wedges fastbootd on "Fetching super".
+- `adb devices` must show 81f12a48 recovery. On the phone itself Termux OpenCode can just use `su`/shell if Android boots; while bootlooping use TWRP's adb or a PC.
+- In TWRP check: `adb shell ls -la /metadata | grep ota`
+  - `/metadata/ota.bak` should exist (stale OTA state still out of the way).
+  - If `/metadata/ota` reappeared, note its contents/date.
+  - Undo if ever needed: `mv /metadata/ota.bak /metadata/ota; sync`.
+
+====================================================================
+2. DIAGNOSE / FIX THE STOCK BOOTLOOP (TWRP works, stock boot_b is verified)
+====================================================================
+Try in this order; keep /data intact unless absolutely necessary.
+
+2.1 Collect evidence (TWRP is up):
+    adb shell 'getprop ro.boot.slot_suffix; getprop ro.boot.bootreason'
+    adb shell 'ls -la /sys/fs/pstore /proc/last_kmsg /metadata/ota /metadata/opex /metadata/gsi/ota' 2>/dev/null
+    adb shell 'cat /proc/last_kmsg | tail -200' 2>/dev/null
+    adb shell 'cat /sys/fs/pstore/console-ramoops* | tail -200' 2>/dev/null   # if present, copy it out
+    adb shell 'cat /metadata/opex/OpexStartupFailFlag'     # was 2 (startup fail flag)
+    adb shell 'dmesg | grep -iE "avb|verity|snapshot|cow|dm-|fb|panel|vendor|module|scmversion" | tail -100'
+
+2.2 Metadata-related suspects:
+- Stale /metadata/ota (already moved aside) and OPLUS opex flag=2. Try clearing the OPLUS startup-fail flag: write 0 to /metadata/opex/OpexStartupFailFlag (check what files are in /metadata/opex first — there may be a proper flag name), then reboot.
+- /metadata/gsi/ota/lp_metadata looked like random garbage; it is only GSI metadata — if boot still fails, move it aside too (`mv /metadata/gsi/ota/lp_metadata /metadata/gsi/ota/lp_metadata.bak`).
+- Do NOT wipe /data in this step. /metadata is separate from /userdata.
+
+2.3 Snapshot / COW check (from an AK3 zip's tools, e.g. extract ANYKERNEL zip):
+    adb push tools/snapshotupdater_static /tmp/snapshotupdater ; adb push tools/lptools_static /tmp/lptools
+    adb shell 'chmod 755 /tmp/snapshotupdater /tmp/lptools'
+    adb shell '/tmp/snapshotupdater dump'
+    (TWRP had dm-17..21 = system_b-cow / system_ext_b-cow / vendor_b-cow / product_b-cow / my_product_b-cow, and snapshotupdater showed 15 CREATED snapshots for *_a with cow file size 0.)
+- `lptools` supports: create|remove|resize|replace|map|unmap|free|unlimited-group|clear-cow. Be careful; clearing COW on stale zero-size snapshots is low risk but verify with `snapshotupdater dump` first. A factory reset of /metadata (NOT /data) is a bigger hammer if metadata is corrupt.
+
+2.4 If still bootlooping with verified stock boot/system:
+- Reflash vbmeta with verification flags disabled (this is what AK3's httools does; it's normal on unlocked bootloaders):
+    fastboot --disable-verity --disable-verification flash vbmeta_b vbmeta.img
+    fastboot --disable-verity --disable-verification flash vbmeta_system_b vbmeta_system.img
+    fastboot --disable-verity --disable-verification flash vbmeta_vendor_b vbmeta_vendor.img
+  (use fastbootd for super/logical, bootloader for critical/physical; old fastboot 34.0.5).
+- Reflash the full payload again via fastbootd if any physical partition hash differs from payload (except the three vbmeta padding cases and recovery). Note: flashing in fastbootd reproduces COW/snapshot anomalies; after reflash also clear /metadata/ota.
+- Diagnostic only: try booting slot a (`fastboot --set-active=a`, then `fastboot reboot`). Slot a has stale _a snapshots; if it boots, that confirms the _b-side payload/metadata issue. Set back to b afterward.
+- Last resort: wipe /data (`fastboot -w` or TWRP factory reset). The user backed up /data (55 GB) and said "copy is done". Do this only if non-destructive options fail and the user agrees.
+
+====================================================================
+3. KERNEL REPO / BRICK ANALYSIS (fix + rebuild to green workflow)
+====================================================================
+Fork:     https://github.com/iflyabd/OnePlus-KsuNext_NMS  (default branch master, HEAD 4eee863a92)
+Upstream: https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS
+
+Bricked build:
+- Run 49417033060 (2026-12-14), workflow build-kernel-release.yml
+- Artifact: AK3_OP11r_android12-5.10.246_KSUN_33764_NMS_1.36.13.zip (artifact id 16824791021, 20,332,005 bytes, sha256 a1837b0762089d03f7c907f8990bf2317b43ee0c75110b79b90cb7debaf8bf89)
+- Config used: configs/OP11r-5.10.246.json
+    manifest            = oneplus_11r_5.10.246_gki_w.xml
+    lto                 = thin
+    c_compiler          = kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183c/bin   (real clang 12.0.6)
+    kcompiler           = string spoofing clang 12.0.5 / LLD 12.0.5
+    uname               = 9-o-g931a7e2ba585   (spoofed to stock 5.10.246-android12-9-o-g931a7e2ba585)
+    ktimestamp          = Thu Aug 13 10:46:39 UTC 2026
+    kabi_pin            = oplus_binder_desc_hooks
+- Manifest oneplus_11r_5.10.246_gki_w.xml sources:
+    kernel_platform/common = AOSP kernel/common @ 467c4d11c4651bb52b1572d9ff77db253c6d9f5e (Makefile 5.10.246)
+    ./ (root)              = OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8475 branch oneplus/sm8475_b_16.0.0_oneplus_11r (commit 46ba2a7, "Synchronize code for CPH2487_16.0.1.300(EX01)")
+    AnYKernel3 suite from Bouteillepleine/AnyKernel3 branch suite
+- Note: OnePlusOSS android_kernel_common_oneplus_sm8475 branch oneplus/sm8475_b_16.0.0_oneplus_11r is STILL 5.10.236 (commit 5b5ead1b, Makefile SUBLEVEL=236). So oneplus_11r_w.xml / OP11r.json is a 5.10.236 build; OP11r-5.10.246 switched to AOSP common to get 5.10.246. The build itself was GREEN (KMI check: 7297/7297 ABI symbols in vmlinux, 0 CRC changed).
+
+Built Image vs stock payload Image (extracted from boot.img):
+- uname/vermagic strings match stock by spoofing; real compiler is clang 12.0.6 vs stock clang 12.0.5.
+- CONFIG_LTO_CLANG_THIN=y  vs stock CONFIG_LTO_CLANG_FULL=y
+- CONFIG_MODULE_SCMVERSION is NOT set vs stock =y
+- CONFIG_TRIM_UNUSED_KSYMS is NOT set vs stock =y
+- Many CONFIG_OPLUS_* (OPLUS scheduler / F2FS / THP / FILE_MONITOR etc.) absent in built Image; stock has them.
+- Built adds: CONFIG_SCHED_BORE=y, CONFIG_MQ_IOSCHED_ADIOS, CONFIG_TCP_CONG_* (BBR/BBR3), CONFIG_BBG/NMS options, baseband_guard in CONFIG_LSM.
+- Because AOSP common has no OPLUS Kconfig/code, many of those stock options cannot simply be enabled without a OnePlusOSS/OPLUS-patched common tree.
+
+AK3 brick zip (suite script) analysis:
+- anykernel.sh: block=boot; do.devicecheck=0; do.modules=0; do.cleanup=1; do.check_boot_version=1; keycheck.timeout=25; ramdisk_compression=auto; patch_vbmeta_flag=auto; no_magisk_check=1.
+- It runs do_check_boot_version comparing the zip's Image uname with the running kernel (TWRP itself is 5.10.246-android12-9-o-g931a7e2ba585, so they match).
+- If /data/adb/magisk or /sbin/.magisk exists it asks a Vol-Up/Down prompt (25 s timeout; anything else exits). This did not apply if no Magisk residue.
+- split_boot -> if split_img/ramdisk.cpio exists calls unpack_ramdisk + write_boot, else flash_boot. Only boot is in the zip, so write_boot's flash_generic vendor_boot/vendor_kernel_boot/vendor_dlkm/system_dlkm/dtbo calls are no-ops.
+- write_boot repacks boot, flashes boot, then runs httools_static to patch/disable flags in the matching vbmeta partition. This is standard, but restoring stock vbmeta (done) should undo it.
+- ak3-core.sh also contains lptools/snapshotupdater logic for snapshot devices, but only in the logical-partition flash_generic path.
+
+So two independent problems may exist:
+(A) Stock Android bootloop after restoring stock boot: likely stale/active OTA snapshot/COW metadata or OPLUS startup-fail state (see section 2), OR something in super that payload reflash did not fix. (B) Custom kernel build may not boot even once stock boots: config/source mismatch vs stock vendor modules (missing OPLUS features, LTO full vs thin, compiler 12.0.6 vs 12.0.5, SCMVERSION/TRIM_UNUSED_KSYMS). Validate both separately: FIRST get stock booting, THEN flash the rebuilt kernel and test.
+
+Fix options for the repo (pick and verify, then push to iflyabd/OnePlus-KsuNext_NMS master):
+1. Best-case: change configs/OP11r-5.10.246.json to "lto": "full"; if possible use clang r416183b (12.0.5) for c_compiler; check whether enabling CONFIG_MODULE_SCMVERSION / CONFIG_TRIM_UNUSED_KSYMS is possible in AOSP common (probably not; symbols may not exist).
+2. Compare stock config (extract from payload boot.img Image with scripts/extract-ikconfig) against the built Image's config; if OPLUS options are required for boot, a 5.10.246 build from pure AOSP common cannot provide them. Options:
+   - Build from OnePlusOSS common (oneplus_11r_w.xml, 5.10.236) — changes sublevel to 236 (would mismatch stock vendor modules; probably not acceptable unless 236 vendor dlkm also flashed).
+   - Or wait/check for an updated OnePlusOSS common branch for 16.0.5 / 5.10.246 (https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8475/branches).
+3. Verify the AK3-generated boot.img: unzip the artifact, use magiskboot (from tools/) to unpack the stock boot.img and the AK3 output; compare headers/ramdisk; ensure only the kernel was replaced and the AVB/vbmeta handling is right. Try building/flashing with patch_vbmeta_flag disabled if suspect.
+4. After editing repo files, commit + push to master (gh api or git if available), then run workflow:
+     gh workflow run build-kernel-release.yml -R iflyabd/OnePlus-KsuNext_NMS --ref master \
+       -f op_model=android12-5.10 -f op_target_model=OP11r-5.10.246 -f make_release=false -f same_firmware_kernels=false
+   (optionally -f debug=true -f clean_build=true; ksu_options default pinned).
+   Watch/list runs:
+     gh run list -R iflyabd/OnePlus-KsuNext_NMS --limit 10
+     gh run watch <run-id> -R iflyabd/OnePlus-KsuNext_NMS
+   Download the artifact:
+     gh run download <run-id> -R iflyabd/OnePlus-KsuNext_NMS -n <artifact-name> -D ./out
+   (If gh API is flaky, `curl.exe --retry 5 --retry-all-errors` on the artifact URL works.)
+5. Verify new zip contents: anykernel.sh, Image, tools/. Extract Image config/uname/vermagic and compare with stock config; confirm KMI check was green in the run log.
+
+Flash + verify the rebuilt kernel (only after stock boots):
+   adb push AK3_OP11r_*.zip /tmp/
+   adb shell 'twrp install /tmp/AK3_OP11r_*.zip'
+   adb reboot
+   watch: adb devices (Android should appear), adb shell getprop sys.boot_completed == 1, getprop ro.boot.slot_suffix == _b, uname -a shows 5.10.246-android12-9-o-g931a7e2ba585, and phone does not reboot at the logo. Capture `adb shell dmesg | tail`, `lsmod`, `logcat -d -b all | tail -200` on first boot.
+
+Post-boot root/LSPosed plan (after kernel boots):
+- Install KernelSU-Next manager APK (KernelSU_Next_v3.4.2_33355-release.apk or matching current KSU version).
+- Install ZygiskNext v1.5.3.
+- Install LSPosed fork JingMatrix/Vector v2.2 (Vector-v2.2-3080-Release.zip) and verify modules load / root works.
+
+====================================================================
+4. LOCAL FILES ON THE PC (not present on the phone; paths for reference)
+====================================================================
+%TEMP% = C:\Users\POSTE02\AppData\Local\Temp
+- gh CLI authenticated as iflyabd: %TEMP%\gh_cli\bin\gh.exe
+- Brick AK3 zip: %TEMP%\brick.zip; extracted: %TEMP%\brick_extracted
+- WildKernels 5.10.236 AK3 extract: %TEMP%\good_extracted
+- AK3 suite source: %TEMP%\ak3suite\AnyKernel3-suite
+- Fork source: %TEMP%\repo_fork\OnePlus-KsuNext_NMS-master
+- Upstream source: %TEMP%\repo_upstream\OnePlus-KsuNext_NMS-master
+- Build log for run 49417033060: %TEMP%\run49417033060.log
+- Stock payload extracted: C:\Users\POSTE02\Desktop\payload_extracted (46 images)
+- Stock boot backup: C:\Users\POSTE02\Desktop\phone_backups\boot_b_stock_before_ak3.img
+- Old fastboot 34.0.5: %TEMP%\pt_old\fastboot.exe; adb/sqlite3: %TEMP%\platform-tools\
+- TWRP logs pulled: %TEMP%\twrp_logs
+- On the phone Termux: install gh (`pkg install gh`) and `gh auth login` as iflyabd, or use the OpenCode GitHub integration. Termux shell has root (su) once Android boots.
